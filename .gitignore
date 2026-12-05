@@ -1,0 +1,6 @@
+dedupfs
+dedupfs_gdb
+backing/*.bin
+mnt/*
+*.o
+core*
