@@ -186,3 +186,11 @@ Container After GC     : 795669 bytes
 Physical Space Freed   : 5328383 bytes
 ==========================================
 ```
+
+---
+
+## Disclaimer & License
+
+`dedupfs` is an independent, clean-room educational and portfolio project written from scratch using public open-source libraries (`libfuse3`, OpenSSL, `zlib`, `LZ4`) and published academic algorithms (FastCDC). It contains no proprietary code, schemas, or confidential information from any employer.
+
+Licensed under the [MIT License](LICENSE).
