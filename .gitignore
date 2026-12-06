@@ -4,3 +4,4 @@ backing/*.bin
 mnt/*
 *.o
 core*
+backing/

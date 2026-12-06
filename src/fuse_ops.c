@@ -2,6 +2,8 @@
 #include <string.h>
 #include <stdlib.h>
 #include <errno.h>
+#include <limits.h>
+#include <stdlib.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -22,15 +24,26 @@ int fs_init(const char *container_path, comp_algo_t comp_mode) {
         pthread_rwlock_init(&g_fs.files[i].lock, NULL);
     }
 
-    g_fs.container_fd = open(container_path, O_CREAT | O_RDWR | O_TRUNC, 0644);
+    g_fs.container_fd = open(container_path, O_CREAT | O_RDWR, 0644);
     if (g_fs.container_fd < 0) {
         perror("Failed to open backing container");
+        return -1;
+    }
+    char resolved_dir[PATH_MAX];
+    if (realpath("backing", resolved_dir) != NULL) {
+        snprintf(g_fs.meta_path, sizeof(g_fs.meta_path), "%s/dedupfs.meta", resolved_dir);
+    } else {
+        strncpy(g_fs.meta_path, "backing/dedupfs.meta", sizeof(g_fs.meta_path) - 1);
+    }
+    if (meta_load(g_fs.meta_path) < 0) {
+        fprintf(stderr, "Failed to load persistent metadata\n");
         return -1;
     }
     return 0;
 }
 
 void fs_destroy(void) {
+    meta_save(g_fs.meta_path);
     store_print_stats();
 
     pthread_mutex_lock(&g_fs.table_lock);

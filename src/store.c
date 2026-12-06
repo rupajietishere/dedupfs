@@ -1,3 +1,4 @@
+#include <fcntl.h>
 #include "dedupfs.h"
 #include <zlib.h>
 #include <lz4.h>
@@ -185,4 +186,127 @@ void store_print_stats(void) {
     printf("Total Reduction Factor : %.2fx (%.1f%% saved)\n", total_ratio, total_pct);
     printf("========================================\n");
     pthread_mutex_unlock(&g_fs.store_lock);
+}
+
+chunk_entry_t *store_lookup_chunk(const fingerprint_t *fp) {
+    uint32_t bucket = fp_bucket_index(fp);
+    chunk_entry_t *curr = g_fs.fp_table[bucket];
+    while (curr) {
+        if (memcmp(curr->fp.sha256, fp->sha256, HASH_LEN) == 0) {
+            return curr;
+        }
+        curr = curr->next;
+    }
+    return NULL;
+}
+
+void store_insert_loaded_chunk(chunk_entry_t *entry) {
+    uint32_t bucket = fp_bucket_index(&entry->fp);
+    entry->next = g_fs.fp_table[bucket];
+    g_fs.fp_table[bucket] = entry;
+}
+
+int store_garbage_collect(const char *container_path, const char *meta_path) {
+    char tmp_container[PATH_MAX + 32];
+    snprintf(tmp_container, sizeof(tmp_container), "%s.gc.tmp", container_path);
+
+    FILE *new_fp = fopen(tmp_container, "wb");
+    if (!new_fp) {
+        perror("gc fopen tmp container");
+        return -1;
+    }
+
+    pthread_mutex_lock(&g_fs.store_lock);
+
+    uint64_t old_physical = g_fs.physical_bytes_written;
+    uint64_t new_offset = 0;
+    uint64_t live_raw_bytes = 0;
+    uint64_t live_chunks = 0;
+    uint64_t dead_chunks = 0;
+
+    for (int b = 0; b < FP_BUCKETS; b++) {
+        chunk_entry_t *prev = NULL;
+        chunk_entry_t *curr = g_fs.fp_table[b];
+
+        while (curr) {
+            if (curr->ref_count == 0) {
+                chunk_entry_t *to_free = curr;
+                if (prev) {
+                    prev->next = curr->next;
+                } else {
+                    g_fs.fp_table[b] = curr->next;
+                }
+                curr = curr->next;
+                free(to_free);
+                dead_chunks++;
+                continue;
+            }
+
+            uint8_t *buf = malloc(curr->stored_length);
+            if (!buf) {
+                fclose(new_fp);
+                unlink(tmp_container);
+                pthread_mutex_unlock(&g_fs.store_lock);
+                return -1;
+            }
+
+            ssize_t r = pread(g_fs.container_fd, buf, curr->stored_length, (off_t)curr->container_offset);
+            if (r != (ssize_t)curr->stored_length || fwrite(buf, 1, curr->stored_length, new_fp) != curr->stored_length) {
+                free(buf);
+                fclose(new_fp);
+                unlink(tmp_container);
+                pthread_mutex_unlock(&g_fs.store_lock);
+                return -1;
+            }
+            free(buf);
+
+            curr->container_offset = new_offset;
+            new_offset += curr->stored_length;
+            live_raw_bytes += curr->raw_length;
+            live_chunks++;
+
+            prev = curr;
+            curr = curr->next;
+        }
+    }
+
+    fflush(new_fp);
+    fsync(fileno(new_fp));
+    fclose(new_fp);
+
+    close(g_fs.container_fd);
+    if (rename(tmp_container, container_path) != 0) {
+        perror("gc rename container");
+        pthread_mutex_unlock(&g_fs.store_lock);
+        return -1;
+    }
+
+    g_fs.container_fd = open(container_path, O_CREAT | O_RDWR, 0644);
+    g_fs.container_write_offset = new_offset;
+    g_fs.post_dedup_bytes = live_raw_bytes;
+    g_fs.physical_bytes_written = new_offset;
+    g_fs.unique_chunks = live_chunks;
+
+    uint64_t active_logical = 0;
+    for (int i = 0; i < MAX_FILES; i++) {
+        if (g_fs.files[i].in_use) {
+            active_logical += g_fs.files[i].size;
+        }
+    }
+    g_fs.logical_bytes_written = active_logical;
+
+    pthread_mutex_unlock(&g_fs.store_lock);
+
+    if (meta_save(meta_path) != 0) {
+        return -1;
+    }
+
+    uint64_t reclaimed = (old_physical > new_offset) ? (old_physical - new_offset) : 0;
+    printf("\n=== DEDUPFS GARBAGE COLLECTION SUMMARY ===\n");
+    printf("Live / Dead Chunks     : %lu / %lu\n", live_chunks, dead_chunks);
+    printf("Container Before GC    : %lu bytes\n", old_physical);
+    printf("Container After GC     : %lu bytes\n", new_offset);
+    printf("Physical Space Freed   : %lu bytes\n", reclaimed);
+    printf("==========================================\n");
+    return 0;
 }

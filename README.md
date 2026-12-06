@@ -6,7 +6,7 @@ Imagine a company that backs up its servers every night. Every backup is almost 
 
 ---
 
-## How It Works in 4 Simple Steps
+## How It Works
 
 * **1. Smart File Slicing (FastCDC):** Older backup tools cut files into rigid, equal-sized blocks (like slicing bread into exact 8 KB pieces). If you add a new date header to the top of a file, everything shifts forward. Every slice looks different, and space savings drop to zero. Instead, `dedupfs` looks at the actual data inside the file and picks natural cut points based on byte patterns (keeping slices between `4 KB` and `12 KB`). Even when a file shifts at the start, `dedupfs` quickly finds the exact same cut points again.
 * **2. Fingerprint Matching (SHA-256):** Each slice gets a unique digital fingerprint (a SHA-256 hash). Before saving a slice to disk, `dedupfs` checks its lookup list. If that exact fingerprint is already on disk, `dedupfs` skips writing it again and simply points the new file to the existing slice.
@@ -15,6 +15,8 @@ Imagine a company that backs up its servers every night. Every backup is almost 
   * **`zlib1` (zlib level 1):** Good balance of speed and compression.
   * **`zlib6` (zlib level 6, default):** Shrinks data the most to save maximum disk space.
 * **4. Standard Linux Mount Point:** Once mounted, `dedupfs` behaves just like any regular directory on your machine. Standard Linux commands (`cp`, `cat`, `ls`, `rm`, `sha256sum`) work without any changes, while background thread locks keep simultaneous reads and writes completely safe.
+* **5. Crash-Safe Metadata Persistence (`src/meta.c`):** On unmount, `dedupfs` saves the entire Fingerprint Index and file segment map to `backing/dedupfs.meta` protected by a **CRC32 checksum** and atomic file rename (`fsync` + `rename`). When remounted, all files and deduplication state are restored automatically.
+* **6. Container Garbage Collection (`--gc`):** Deleting files reduces chunk reference counts to zero. Running `./dedupfs --gc` runs a mark-and-sweep compactor that copies live chunks into a fresh container, updates offsets atomically, and reclaims physical disk space.
 
 ---
 
@@ -145,4 +147,27 @@ sha256sum /bin/ls mnt/file1 mnt/file2
 
 # Unmount cleanly (triggers global compression stats printout in Terminal 1):
 fusermount3 -u mnt
+```
+
+### 5. Unmount/Remount Persistence & Garbage Collection (`--gc`)
+```bash
+# Write files, unmount (saves CRC32 metadata), and remount:
+./dedupfs -f mnt &
+PID=$!
+sleep 0.5
+cp /bin/ls mnt/day1.bin
+cp /bin/bash mnt/day2.bin
+fusermount3 -u mnt
+wait $PID
+
+# Remount — files and deduplication index survive intact:
+./dedupfs -f mnt &
+PID=$!
+sleep 0.5
+rm -f mnt/day1.bin
+fusermount3 -u mnt
+wait $PID
+
+# Reclaim physical container space from deleted files:
+./dedupfs --gc
 ```

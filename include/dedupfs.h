@@ -8,6 +8,7 @@
 #include <stddef.h>
 #include <time.h>
 #include <pthread.h>
+#include <limits.h>
 
 #define MAX_FILES       128
 #define MAX_FILENAME    255
@@ -20,9 +21,9 @@
 
 typedef enum {
     COMP_NONE   = 0,
-    COMP_LZ4    = 1,    // LZ4 fast dictionary compression
-    COMP_ZLIB1  = 2,    // zlib level 1 (fast)
-    COMP_ZLIB6  = 3     // zlib level 6 (default)
+    COMP_LZ4    = 1,
+    COMP_ZLIB1  = 2,
+    COMP_ZLIB6  = 3
 } comp_algo_t;
 
 typedef struct {
@@ -34,7 +35,7 @@ typedef struct chunk_entry {
     uint64_t container_offset;
     uint32_t raw_length;
     uint32_t stored_length;
-    uint8_t  comp_type;         // Stores comp_algo_t used for this chunk
+    uint8_t  comp_type;
     uint32_t ref_count;
     struct chunk_entry *next;
 } chunk_entry_t;
@@ -67,6 +68,7 @@ typedef struct {
 
     chunk_entry_t *fp_table[FP_BUCKETS];
     int container_fd;
+    char meta_path[PATH_MAX + 32];
     comp_algo_t comp_mode;
     uint64_t container_write_offset;
     uint64_t logical_bytes_written;
@@ -89,8 +91,14 @@ size_t fastcdc_cut(const uint8_t *src, size_t len);
 void   compute_sha256(const uint8_t *data, size_t len, fingerprint_t *out_fp);
 
 chunk_entry_t *store_put_chunk(const uint8_t *data, uint32_t len);
+chunk_entry_t *store_lookup_chunk(const fingerprint_t *fp);
+void           store_insert_loaded_chunk(chunk_entry_t *entry);
 ssize_t        store_read_chunk(const chunk_entry_t *entry, uint8_t *dst, size_t offset, size_t len);
 void           store_release_chunk(chunk_entry_t *entry);
 void           store_print_stats(void);
+int            store_garbage_collect(const char *container_path, const char *meta_path);
+
+int meta_save(const char *meta_path);
+int meta_load(const char *meta_path);
 
 #endif
