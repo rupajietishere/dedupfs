@@ -87,11 +87,13 @@ To see how disk savings grow over a full month, we saved **30 daily backup files
 * **Day 30 (61.01x Total Reduction / 98.4% Saved):** Out of **354.2 MB** (`354,214,341` bytes) of backups saved over the month, deduplication cut it by **27.22x** (down to `13.0 MB`), and `zlib-6` compression shrank it another **2.24x** down to just **5.8 MB** (`5,805,390` bytes) on disk.
 
 ```text
+Metadata checkpoint saved (1409 unique chunks, 30 files, CRC32=0x165f204f)
+
 === DEDUPFS GLOBAL COMPRESSION STATS ===
 Local Comp Algorithm   : zlib-6
 Pre-Comp (Logical)     : 354214341 bytes
 Post-Dedup (Unique)    : 13011468 bytes
-Post-Comp (On Disk)    : 5805390 bytes
+Post-Comp (On Disk)    : 5805382 bytes
 Unique / Dup Chunks    : 1409 / 36742
 Inline Dedup Ratio     : 27.22x
 Local Comp Ratio       : 2.24x
@@ -170,4 +172,17 @@ wait $PID
 
 # Reclaim physical container space from deleted files:
 ./dedupfs --gc
+```
+
+**Example `--gc` Output (Reclaiming Deleted Backup Space):**
+```text
+Recovered persistent state: 1433 unique chunks, 1 files (CRC32 verified)
+Metadata checkpoint saved (166 unique chunks, 1 files, CRC32=0x8a47c2f7)
+
+=== DEDUPFS GARBAGE COLLECTION SUMMARY ===
+Live / Dead Chunks     : 166 / 1267
+Container Before GC    : 6124052 bytes
+Container After GC     : 795669 bytes
+Physical Space Freed   : 5328383 bytes
+==========================================
 ```
