@@ -15,7 +15,7 @@ Imagine a company that backs up its servers every night. Every backup is almost 
   * **`zlib1` (zlib level 1):** Good balance of speed and compression.
   * **`zlib6` (zlib level 6, default):** Shrinks data the most to save maximum disk space.
 * **4. Standard Linux Mount Point:** Once mounted, `dedupfs` behaves just like any regular directory on your machine. Standard Linux commands (`cp`, `cat`, `ls`, `rm`, `sha256sum`) work without any changes, while background thread locks keep simultaneous reads and writes completely safe.
-* **5. Crash-Safe Metadata Persistence (`src/meta.c`):** On unmount, `dedupfs` saves the entire Fingerprint Index and file segment map to `backing/dedupfs.meta` protected by a **CRC32 checksum** and atomic file rename (`fsync` + `rename`). When remounted, all files and deduplication state are restored automatically.
+* **5. Dual-Mirror Self-Healing Metadata (`src/meta.c`):** On unmount, `dedupfs` atomically writes redundant mirrors (`backing/dedupfs.meta` and `backing/dedupfs.meta.bak`) protected by **CRC32 checksums** (`fsync` + `rename`). If primary metadata corruption is detected on mount, `dedupfs` automatically fails over to the secondary mirror, self-heals the primary file, and restores all files with zero data loss.
 * **6. Container Garbage Collection (`--gc`):** Deleting files reduces chunk reference counts to zero. Running `./dedupfs --gc` runs a mark-and-sweep compactor that copies live chunks into a fresh container, updates offsets atomically, and reclaims physical disk space.
 
 ---
@@ -185,6 +185,17 @@ Container Before GC    : 6124052 bytes
 Container After GC     : 795669 bytes
 Physical Space Freed   : 5328383 bytes
 ==========================================
+```
+
+---
+
+
+**Example Dual-Mirror Failover & Self-Healing Output:**
+```text
+meta_load [/home/rupajiet/projects/dedupfs/backing/dedupfs.meta]: CRC32 mismatch! Expected 0x80e4a157, got 0x61a37643
+Primary metadata corrupted! Attempting automatic failover to /home/rupajiet/projects/dedupfs/backing/dedupfs.meta.bak...
+Self-healed primary metadata mirror (/home/rupajiet/projects/dedupfs/backing/dedupfs.meta) from backup mirror!
+Recovered persistent state from BACKUP mirror: 1267 unique chunks, 1 files (CRC32 verified)
 ```
 
 ---
