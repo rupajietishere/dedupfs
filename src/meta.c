@@ -5,6 +5,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <errno.h>
+#include <limits.h>
 
 #define META_MAGIC   "DDUPMETA"
 #define META_VERSION 1
@@ -49,15 +50,39 @@ typedef struct __attribute__((packed)) {
     uint32_t length;
 } meta_seg_rec_t;
 
-int meta_save(const char *meta_path) {
-    char tmp_path[512];
-    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", meta_path);
+static int write_atomic_mirror(const char *target_path, const meta_header_t *hdr, const uint8_t *payload) {
+    char tmp_path[PATH_MAX + 64];
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", target_path);
 
     FILE *fp = fopen(tmp_path, "wb");
     if (!fp) {
         perror("meta_save fopen");
         return -1;
     }
+
+    if (fwrite(hdr, sizeof(*hdr), 1, fp) != 1) goto fail;
+    if (hdr->payload_size > 0 && fwrite(payload, 1, hdr->payload_size, fp) != hdr->payload_size) goto fail;
+
+    fflush(fp);
+    fsync(fileno(fp));
+    fclose(fp);
+
+    if (rename(tmp_path, target_path) != 0) {
+        perror("meta_save rename");
+        unlink(tmp_path);
+        return -1;
+    }
+    return 0;
+
+fail:
+    fclose(fp);
+    unlink(tmp_path);
+    return -1;
+}
+
+int meta_save(const char *meta_path) {
+    char bak_path[PATH_MAX + 64];
+    snprintf(bak_path, sizeof(bak_path), "%s.bak", meta_path);
 
     pthread_mutex_lock(&g_fs.table_lock);
     pthread_mutex_lock(&g_fs.store_lock);
@@ -74,18 +99,25 @@ int meta_save(const char *meta_path) {
     hdr.dedup_hits             = g_fs.dedup_hits;
 
     uint32_t active_files = 0;
+    size_t total_payload = g_fs.unique_chunks * sizeof(meta_chunk_rec_t);
     for (int i = 0; i < MAX_FILES; i++) {
-        if (g_fs.files[i].in_use) active_files++;
+        if (g_fs.files[i].in_use) {
+            active_files++;
+            total_payload += sizeof(meta_file_rec_t) + (g_fs.files[i].seg_count * sizeof(meta_seg_rec_t));
+        }
     }
     hdr.active_files = active_files;
+    hdr.payload_size = total_payload;
 
-    // Reserve header space; we will rewrite with final CRC32 and payload_size
-    if (fwrite(&hdr, sizeof(hdr), 1, fp) != 1) goto fail;
+    uint8_t *payload = (total_payload > 0) ? malloc(total_payload) : NULL;
+    if (total_payload > 0 && !payload) {
+        pthread_mutex_unlock(&g_fs.store_lock);
+        pthread_mutex_unlock(&g_fs.table_lock);
+        return -1;
+    }
 
-    uLong crc = crc32(0L, Z_NULL, 0);
-    uint64_t payload_bytes = 0;
+    size_t off = 0;
 
-    // 1. Serialize all unique chunks in the Fingerprint Index
     for (int b = 0; b < FP_BUCKETS; b++) {
         chunk_entry_t *curr = g_fs.fp_table[b];
         while (curr) {
@@ -97,14 +129,12 @@ int meta_save(const char *meta_path) {
             crec.comp_type        = curr->comp_type;
             crec.ref_count        = curr->ref_count;
 
-            if (fwrite(&crec, sizeof(crec), 1, fp) != 1) goto fail;
-            crc = crc32(crc, (const Bytef *)&crec, sizeof(crec));
-            payload_bytes += sizeof(crec);
+            memcpy(payload + off, &crec, sizeof(crec));
+            off += sizeof(crec);
             curr = curr->next;
         }
     }
 
-    // 2. Serialize all active files and their segment recipes
     for (int i = 0; i < MAX_FILES; i++) {
         dedup_file_t *f = &g_fs.files[i];
         if (!f->in_use) continue;
@@ -120,9 +150,8 @@ int meta_save(const char *meta_path) {
         frec.mtime_nsec = f->mtime.tv_nsec;
         frec.seg_count  = (uint32_t)f->seg_count;
 
-        if (fwrite(&frec, sizeof(frec), 1, fp) != 1) goto fail;
-        crc = crc32(crc, (const Bytef *)&frec, sizeof(frec));
-        payload_bytes += sizeof(frec);
+        memcpy(payload + off, &frec, sizeof(frec));
+        off += sizeof(frec);
 
         for (size_t s = 0; s < f->seg_count; s++) {
             meta_seg_rec_t srec;
@@ -130,70 +159,59 @@ int meta_save(const char *meta_path) {
             srec.logical_offset = f->segments[s].logical_offset;
             srec.length         = f->segments[s].length;
 
-            if (fwrite(&srec, sizeof(srec), 1, fp) != 1) goto fail;
-            crc = crc32(crc, (const Bytef *)&srec, sizeof(srec));
-            payload_bytes += sizeof(srec);
+            memcpy(payload + off, &srec, sizeof(srec));
+            off += sizeof(srec);
         }
     }
 
-    hdr.crc32 = (uint32_t)crc;
-    hdr.payload_size = payload_bytes;
+    hdr.crc32 = (uint32_t)crc32(0L, payload, (uInt)total_payload);
 
-    rewind(fp);
-    if (fwrite(&hdr, sizeof(hdr), 1, fp) != 1) goto fail;
+    int rc1 = write_atomic_mirror(meta_path, &hdr, payload);
+    int rc2 = write_atomic_mirror(bak_path, &hdr, payload);
 
-    fflush(fp);
-    fsync(fileno(fp));
-    fclose(fp);
-
+    free(payload);
     pthread_mutex_unlock(&g_fs.store_lock);
     pthread_mutex_unlock(&g_fs.table_lock);
 
-    if (rename(tmp_path, meta_path) != 0) {
-        perror("meta_save rename");
+    if (rc1 != 0 || rc2 != 0) {
+        fprintf(stderr, "meta_save: failed writing dual-mirror metadata\n");
         return -1;
     }
 
-    printf("Metadata checkpoint saved (%lu unique chunks, %u files, CRC32=0x%08x)\n",
+    printf("Dual-mirror metadata saved (%lu unique chunks, %u files, CRC32=0x%08x)\n",
            hdr.unique_chunks, hdr.active_files, hdr.crc32);
     return 0;
-
-fail:
-    fclose(fp);
-    unlink(tmp_path);
-    pthread_mutex_unlock(&g_fs.store_lock);
-    pthread_mutex_unlock(&g_fs.table_lock);
-    return -1;
 }
 
-int meta_load(const char *meta_path) {
-    FILE *fp = fopen(meta_path, "rb");
+static int load_single_mirror(const char *path, meta_header_t *out_hdr, uint8_t **out_payload) {
+    FILE *fp = fopen(path, "rb");
     if (!fp) {
-        if (errno == ENOENT) return 1; // Fresh mount, no existing metadata
+        if (errno == ENOENT) return 1;
         perror("meta_load fopen");
         return -1;
     }
 
     meta_header_t hdr;
     if (fread(&hdr, sizeof(hdr), 1, fp) != 1) {
+        fprintf(stderr, "meta_load [%s]: truncated header\n", path);
         fclose(fp);
         return -1;
     }
 
     if (memcmp(hdr.magic, META_MAGIC, 8) != 0 || hdr.version != META_VERSION) {
-        fprintf(stderr, "meta_load: invalid metadata magic or version\n");
+        fprintf(stderr, "meta_load [%s]: invalid metadata magic or version\n", path);
         fclose(fp);
         return -1;
     }
 
-    uint8_t *payload = malloc(hdr.payload_size);
-    if (!payload) {
+    uint8_t *payload = (hdr.payload_size > 0) ? malloc(hdr.payload_size) : NULL;
+    if (hdr.payload_size > 0 && !payload) {
         fclose(fp);
         return -1;
     }
 
     if (hdr.payload_size > 0 && fread(payload, 1, hdr.payload_size, fp) != hdr.payload_size) {
-        fprintf(stderr, "meta_load: truncated metadata payload\n");
+        fprintf(stderr, "meta_load [%s]: truncated metadata payload\n", path);
         free(payload);
         fclose(fp);
         return -1;
@@ -202,9 +220,42 @@ int meta_load(const char *meta_path) {
 
     uint32_t calc_crc = (uint32_t)crc32(0L, payload, (uInt)hdr.payload_size);
     if (calc_crc != hdr.crc32) {
-        fprintf(stderr, "meta_load: CRC32 mismatch! Expected 0x%08x, got 0x%08x\n", hdr.crc32, calc_crc);
+        fprintf(stderr, "meta_load [%s]: CRC32 mismatch! Expected 0x%08x, got 0x%08x\n",
+                path, hdr.crc32, calc_crc);
         free(payload);
         return -1;
+    }
+
+    *out_hdr = hdr;
+    *out_payload = payload;
+    return 0;
+}
+
+int meta_load(const char *meta_path) {
+    char bak_path[PATH_MAX + 64];
+    snprintf(bak_path, sizeof(bak_path), "%s.bak", meta_path);
+
+    meta_header_t hdr;
+    uint8_t *payload = NULL;
+    int used_backup = 0;
+
+    int rc = load_single_mirror(meta_path, &hdr, &payload);
+    if (rc != 0) {
+        if (rc == -1) {
+            fprintf(stderr, "Primary metadata corrupted! Attempting automatic failover to %s...\n", bak_path);
+        }
+        int bak_rc = load_single_mirror(bak_path, &hdr, &payload);
+        if (bak_rc == 1 && rc == 1) {
+            return 1;
+        }
+        if (bak_rc != 0) {
+            fprintf(stderr, "meta_load: both primary and backup metadata mirrors are unusable!\n");
+            return -1;
+        }
+        used_backup = 1;
+        if (write_atomic_mirror(meta_path, &hdr, payload) == 0) {
+            printf("Self-healed primary metadata mirror (%s) from backup mirror!\n", meta_path);
+        }
     }
 
     pthread_mutex_lock(&g_fs.table_lock);
@@ -219,7 +270,6 @@ int meta_load(const char *meta_path) {
 
     size_t off = 0;
 
-    // 1. Rebuild Fingerprint Index
     for (uint64_t c = 0; c < hdr.unique_chunks; c++) {
         meta_chunk_rec_t crec;
         memcpy(&crec, payload + off, sizeof(crec));
@@ -235,7 +285,6 @@ int meta_load(const char *meta_path) {
         store_insert_loaded_chunk(entry);
     }
 
-    // 2. Rebuild File Namespace & Segment Recipes
     for (uint32_t i = 0; i < hdr.active_files && i < MAX_FILES; i++) {
         meta_file_rec_t frec;
         memcpy(&frec, payload + off, sizeof(frec));
@@ -244,13 +293,13 @@ int meta_load(const char *meta_path) {
         dedup_file_t *f = &g_fs.files[i];
         f->in_use = 1;
         strncpy(f->name, frec.name, MAX_FILENAME);
-        f->size         = frec.size;
-        f->mode         = frec.mode;
-        f->uid          = frec.uid;
-        f->gid          = frec.gid;
-        f->atime.tv_sec = frec.mtime_sec;
-        f->mtime.tv_sec = frec.mtime_sec;
-        f->ctime.tv_sec = frec.mtime_sec;
+        f->size          = frec.size;
+        f->mode          = frec.mode;
+        f->uid           = frec.uid;
+        f->gid           = frec.gid;
+        f->atime.tv_sec  = frec.mtime_sec;
+        f->mtime.tv_sec  = frec.mtime_sec;
+        f->ctime.tv_sec  = frec.mtime_sec;
         f->mtime.tv_nsec = frec.mtime_nsec;
 
         f->seg_count = frec.seg_count;
@@ -282,7 +331,7 @@ int meta_load(const char *meta_path) {
     pthread_mutex_unlock(&g_fs.store_lock);
     pthread_mutex_unlock(&g_fs.table_lock);
 
-    printf("Recovered persistent state: %lu unique chunks, %u files (CRC32 verified)\n",
-           hdr.unique_chunks, hdr.active_files);
+    printf("Recovered persistent state from %s mirror: %lu unique chunks, %u files (CRC32 verified)\n",
+           used_backup ? "BACKUP" : "PRIMARY", hdr.unique_chunks, hdr.active_files);
     return 0;
 }

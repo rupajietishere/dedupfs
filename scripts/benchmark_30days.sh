@@ -5,7 +5,7 @@ MODE="${1:-zlib6}"
 MNT_DIR="mnt"
 CONTAINER="backing/container_0001.bin"
 
-rm -rf backing/*.bin backing/*.meta backing/*.tmp
+rm -rf backing/*.bin backing/*.meta backing/*.tmp backing/*.bak
 mkdir -p "$MNT_DIR" backing
 
 ./dedupfs --comp="$MODE" -f "$MNT_DIR" &

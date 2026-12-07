@@ -15,4 +15,4 @@ gdb_build: $(SRCS) $(HDRS)
 	$(CC) $(CFLAGS) $(SRCS) -o dedupfs_gdb $(LDFLAGS)
 
 clean:
-	rm -f dedupfs dedupfs_gdb backing/*.bin backing/*.meta backing/*.tmp
+	rm -f dedupfs dedupfs_gdb backing/*.bin backing/*.meta backing/*.tmp backing/*.bak
