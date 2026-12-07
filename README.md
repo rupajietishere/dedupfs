@@ -190,6 +190,24 @@ Physical Space Freed   : 5328383 bytes
 ---
 
 
+### 6. Test Primary Metadata Corruption & Automatic Failover
+```bash
+# 1. Corrupt primary metadata by flipping 1 byte in backing/dedupfs.meta:
+python3 -c '
+data = bytearray(open("backing/dedupfs.meta", "rb").read())
+data[-10] ^= 0xFF
+open("backing/dedupfs.meta", "wb").write(data)
+'
+
+# 2. Remount — detects CRC32 mismatch, fails over to .bak, and self-heals primary:
+./dedupfs -f mnt &
+PID=$!
+sleep 0.5
+sha256sum mnt/day2.bin
+fusermount3 -u mnt
+wait $PID
+```
+
 **Example Dual-Mirror Failover & Self-Healing Output:**
 ```text
 meta_load [/home/rupajiet/projects/dedupfs/backing/dedupfs.meta]: CRC32 mismatch! Expected 0x80e4a157, got 0x61a37643
