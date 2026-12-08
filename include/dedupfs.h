@@ -37,6 +37,7 @@ typedef struct chunk_entry {
     uint32_t stored_length;
     uint8_t  comp_type;
     uint32_t ref_count;
+    uint32_t chunk_id;
     struct chunk_entry *next;
 } chunk_entry_t;
 
@@ -76,6 +77,9 @@ typedef struct {
     uint64_t physical_bytes_written;
     uint64_t unique_chunks;
     uint64_t dedup_hits;
+    uint64_t ingest_ns;
+    uint64_t restore_bytes;
+    uint64_t restore_ns;
     pthread_mutex_t store_lock;
 } dedupfs_state_t;
 
@@ -95,7 +99,7 @@ chunk_entry_t *store_lookup_chunk(const fingerprint_t *fp);
 void           store_insert_loaded_chunk(chunk_entry_t *entry);
 ssize_t        store_read_chunk(const chunk_entry_t *entry, uint8_t *dst, size_t offset, size_t len);
 void           store_release_chunk(chunk_entry_t *entry);
-void           store_print_stats(void);
+void           store_print_stats(uint64_t meta_bytes);
 int            store_garbage_collect(const char *container_path, const char *meta_path);
 
 int meta_save(const char *meta_path);

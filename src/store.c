@@ -160,32 +160,46 @@ void store_release_chunk(chunk_entry_t *entry) {
     pthread_mutex_unlock(&g_fs.store_lock);
 }
 
-void store_print_stats(void) {
-    pthread_mutex_lock(&g_fs.store_lock);
+void store_print_stats(uint64_t meta_bytes) {
+    uint64_t total_disk = g_fs.physical_bytes_written + meta_bytes;
     double dedup_ratio = (g_fs.post_dedup_bytes > 0)
         ? (double)g_fs.logical_bytes_written / (double)g_fs.post_dedup_bytes
         : 1.0;
-    double local_comp_ratio = (g_fs.physical_bytes_written > 0)
+    double comp_ratio = (g_fs.physical_bytes_written > 0)
         ? (double)g_fs.post_dedup_bytes / (double)g_fs.physical_bytes_written
         : 1.0;
-    double total_ratio = (g_fs.physical_bytes_written > 0)
+    double data_ratio = (g_fs.physical_bytes_written > 0)
         ? (double)g_fs.logical_bytes_written / (double)g_fs.physical_bytes_written
         : 1.0;
-    double total_pct = (g_fs.logical_bytes_written > 0)
-        ? (1.0 - ((double)g_fs.physical_bytes_written / (double)g_fs.logical_bytes_written)) * 100.0
+    double total_ratio = (total_disk > 0)
+        ? (double)g_fs.logical_bytes_written / (double)total_disk
+        : 1.0;
+    double saved_pct = (g_fs.logical_bytes_written > 0)
+        ? (1.0 - ((double)total_disk / (double)g_fs.logical_bytes_written)) * 100.0
+        : 0.0;
+    double ingest_mbps = (g_fs.ingest_ns > 0)
+        ? ((double)g_fs.logical_bytes_written / (1024.0 * 1024.0)) / ((double)g_fs.ingest_ns / 1e9)
+        : 0.0;
+    double restore_mbps = (g_fs.restore_ns > 0)
+        ? ((double)g_fs.restore_bytes / (1024.0 * 1024.0)) / ((double)g_fs.restore_ns / 1e9)
         : 0.0;
 
-    printf("\n=== DEDUPFS GLOBAL COMPRESSION STATS ===\n");
+    printf("\n=== DEDUPFS GLOBAL COMPRESSION & THROUGHPUT STATS ===\n");
     printf("Local Comp Algorithm   : %s\n", comp_algo_name(g_fs.comp_mode));
     printf("Pre-Comp (Logical)     : %lu bytes\n", g_fs.logical_bytes_written);
     printf("Post-Dedup (Unique)    : %lu bytes\n", g_fs.post_dedup_bytes);
-    printf("Post-Comp (On Disk)    : %lu bytes\n", g_fs.physical_bytes_written);
+    printf("Container Data On Disk : %lu bytes (%.2fx data-only)\n", g_fs.physical_bytes_written, data_ratio);
+    printf("Metadata Index On Disk : %lu bytes (4-byte chunk IDs)\n", meta_bytes);
+    printf("Total On Disk (All)    : %lu bytes\n", total_disk);
     printf("Unique / Dup Chunks    : %lu / %lu\n", g_fs.unique_chunks, g_fs.dedup_hits);
     printf("Inline Dedup Ratio     : %.2fx\n", dedup_ratio);
-    printf("Local Comp Ratio       : %.2fx\n", local_comp_ratio);
-    printf("Total Reduction Factor : %.2fx (%.1f%% saved)\n", total_ratio, total_pct);
-    printf("========================================\n");
-    pthread_mutex_unlock(&g_fs.store_lock);
+    printf("Local Comp Ratio       : %.2fx\n", comp_ratio);
+    printf("True Total Reduction   : %.2fx (%.1f%% saved incl. metadata)\n", total_ratio, saved_pct);
+    if (ingest_mbps > 0.0)
+        printf("FUSE Ingest Throughput : %.1f MB/s\n", ingest_mbps);
+    if (restore_mbps > 0.0)
+        printf("FUSE Restore Throughput: %.1f MB/s\n", restore_mbps);
+    printf("=====================================================\n");
 }
 
 chunk_entry_t *store_lookup_chunk(const fingerprint_t *fp) {

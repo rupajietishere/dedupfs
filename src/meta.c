@@ -8,7 +8,7 @@
 #include <limits.h>
 
 #define META_MAGIC   "DDUPMETA"
-#define META_VERSION 1
+#define META_VERSION 2
 
 typedef struct __attribute__((packed)) {
     char     magic[8];
@@ -45,7 +45,7 @@ typedef struct __attribute__((packed)) {
 } meta_file_rec_t;
 
 typedef struct __attribute__((packed)) {
-    uint8_t  sha256[HASH_LEN];
+    uint32_t chunk_id;
     uint64_t logical_offset;
     uint32_t length;
 } meta_seg_rec_t;
@@ -117,10 +117,12 @@ int meta_save(const char *meta_path) {
     }
 
     size_t off = 0;
+    uint32_t next_id = 0;
 
     for (int b = 0; b < FP_BUCKETS; b++) {
         chunk_entry_t *curr = g_fs.fp_table[b];
         while (curr) {
+            curr->chunk_id = next_id++;
             meta_chunk_rec_t crec;
             memcpy(crec.sha256, curr->fp.sha256, HASH_LEN);
             crec.container_offset = curr->container_offset;
@@ -128,7 +130,6 @@ int meta_save(const char *meta_path) {
             crec.stored_length    = curr->stored_length;
             crec.comp_type        = curr->comp_type;
             crec.ref_count        = curr->ref_count;
-
             memcpy(payload + off, &crec, sizeof(crec));
             off += sizeof(crec);
             curr = curr->next;
@@ -149,23 +150,20 @@ int meta_save(const char *meta_path) {
         frec.mtime_sec  = f->mtime.tv_sec;
         frec.mtime_nsec = f->mtime.tv_nsec;
         frec.seg_count  = (uint32_t)f->seg_count;
-
         memcpy(payload + off, &frec, sizeof(frec));
         off += sizeof(frec);
 
         for (size_t s = 0; s < f->seg_count; s++) {
             meta_seg_rec_t srec;
-            memcpy(srec.sha256, f->segments[s].chunk->fp.sha256, HASH_LEN);
+            srec.chunk_id       = f->segments[s].chunk->chunk_id;
             srec.logical_offset = f->segments[s].logical_offset;
             srec.length         = f->segments[s].length;
-
             memcpy(payload + off, &srec, sizeof(srec));
             off += sizeof(srec);
         }
     }
 
     hdr.crc32 = (uint32_t)crc32(0L, payload, (uInt)total_payload);
-
     int rc1 = write_atomic_mirror(meta_path, &hdr, payload);
     int rc2 = write_atomic_mirror(bak_path, &hdr, payload);
 
@@ -178,8 +176,8 @@ int meta_save(const char *meta_path) {
         return -1;
     }
 
-    printf("Dual-mirror metadata saved (%lu unique chunks, %u files, CRC32=0x%08x)\n",
-           hdr.unique_chunks, hdr.active_files, hdr.crc32);
+    printf("Dual-mirror metadata saved (%lu unique chunks, %u files, %zu bytes, CRC32=0x%08x)\n",
+           hdr.unique_chunks, hdr.active_files, sizeof(hdr) + total_payload, hdr.crc32);
     return 0;
 }
 
@@ -245,9 +243,7 @@ int meta_load(const char *meta_path) {
             fprintf(stderr, "Primary metadata corrupted! Attempting automatic failover to %s...\n", bak_path);
         }
         int bak_rc = load_single_mirror(bak_path, &hdr, &payload);
-        if (bak_rc == 1 && rc == 1) {
-            return 1;
-        }
+        if (bak_rc == 1 && rc == 1) return 1;
         if (bak_rc != 0) {
             fprintf(stderr, "meta_load: both primary and backup metadata mirrors are unusable!\n");
             return -1;
@@ -268,8 +264,11 @@ int meta_load(const char *meta_path) {
     g_fs.unique_chunks          = hdr.unique_chunks;
     g_fs.dedup_hits             = hdr.dedup_hits;
 
-    size_t off = 0;
+    chunk_entry_t **id_map = (hdr.unique_chunks > 0)
+        ? calloc((size_t)hdr.unique_chunks, sizeof(chunk_entry_t *))
+        : NULL;
 
+    size_t off = 0;
     for (uint64_t c = 0; c < hdr.unique_chunks; c++) {
         meta_chunk_rec_t crec;
         memcpy(&crec, payload + off, sizeof(crec));
@@ -282,7 +281,9 @@ int meta_load(const char *meta_path) {
         entry->stored_length    = crec.stored_length;
         entry->comp_type        = crec.comp_type;
         entry->ref_count        = crec.ref_count;
+        entry->chunk_id         = (uint32_t)c;
         store_insert_loaded_chunk(entry);
+        if (id_map) id_map[c] = entry;
     }
 
     for (uint32_t i = 0; i < hdr.active_files && i < MAX_FILES; i++) {
@@ -311,22 +312,21 @@ int meta_load(const char *meta_path) {
             memcpy(&srec, payload + off, sizeof(srec));
             off += sizeof(srec);
 
-            fingerprint_t fp_key;
-            memcpy(fp_key.sha256, srec.sha256, HASH_LEN);
-            chunk_entry_t *chunk = store_lookup_chunk(&fp_key);
-            if (!chunk) {
-                fprintf(stderr, "meta_load: missing chunk reference for file %s\n", f->name);
+            if (!id_map || srec.chunk_id >= hdr.unique_chunks || !id_map[srec.chunk_id]) {
+                fprintf(stderr, "meta_load: invalid chunk_id %u for file %s\n", srec.chunk_id, f->name);
+                free(id_map);
                 free(payload);
                 pthread_mutex_unlock(&g_fs.store_lock);
                 pthread_mutex_unlock(&g_fs.table_lock);
                 return -1;
             }
-            f->segments[s].chunk          = chunk;
+            f->segments[s].chunk          = id_map[srec.chunk_id];
             f->segments[s].logical_offset = srec.logical_offset;
             f->segments[s].length         = srec.length;
         }
     }
 
+    free(id_map);
     free(payload);
     pthread_mutex_unlock(&g_fs.store_lock);
     pthread_mutex_unlock(&g_fs.table_lock);

@@ -87,19 +87,32 @@ To see how disk savings grow over a full month, we saved **30 daily backup files
 * **Day 30 (61.01x Total Reduction / 98.4% Saved):** Out of **354.2 MB** (`354,214,341` bytes) of backups saved over the month, deduplication cut it by **27.22x** (down to `13.0 MB`), and `zlib-6` compression shrank it another **2.24x** down to just **5.8 MB** (`5,805,390` bytes) on disk.
 
 ```text
-Metadata checkpoint saved (1409 unique chunks, 30 files, CRC32=0x165f204f)
+Dual-mirror metadata saved (1409 unique chunks, 30 files, 694049 bytes, CRC32=0x16543a33)
 
-=== DEDUPFS GLOBAL COMPRESSION STATS ===
+=== DEDUPFS GLOBAL COMPRESSION & THROUGHPUT STATS ===
 Local Comp Algorithm   : zlib-6
 Pre-Comp (Logical)     : 354214341 bytes
 Post-Dedup (Unique)    : 13011468 bytes
-Post-Comp (On Disk)    : 5805382 bytes
+Container Data On Disk : 5805388 bytes (61.01x data-only)
+Metadata Index On Disk : 694049 bytes (4-byte chunk IDs)
+Total On Disk (All)    : 6499437 bytes
 Unique / Dup Chunks    : 1409 / 36742
 Inline Dedup Ratio     : 27.22x
 Local Comp Ratio       : 2.24x
-Total Reduction Factor : 61.01x (98.4% saved)
-========================================
+True Total Reduction   : 54.50x (98.2% saved incl. metadata)
+FUSE Ingest Throughput : 208.1 MB/s
+FUSE Restore Throughput: 167.8 MB/s
+=====================================================
 ```
+
+**Baseline Comparison (Same 354.21 MB 30-Day Shifted Workload):**
+
+| Tool / Method | Total On Disk | Reduction Ratio | Random File Access |
+| :--- | :--- | :--- | :--- |
+| **`tar + zstd` (default)** | `128.15 MB` | `2.76x` | No (monolithic archive) |
+| **`restic` (CDC + zstd)** | `10.05 MB` | `35.25x` | Snapshot mount / restore |
+| **`tar + zstd --long=27`** | `6.61 MB` | `53.59x` | No (128 MB window limit) |
+| **`dedupfs` (data + metadata)** | **`6.50 MB`** | **`54.50x`** | **Yes (live POSIX FUSE mount)** |
 
 ---
 

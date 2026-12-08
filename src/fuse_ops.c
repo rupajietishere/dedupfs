@@ -1,9 +1,11 @@
 #include "dedupfs.h"
 #include <string.h>
 #include <stdlib.h>
+#include <sys/stat.h>
 #include <errno.h>
 #include <limits.h>
 #include <stdlib.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -44,7 +46,9 @@ int fs_init(const char *container_path, comp_algo_t comp_mode) {
 
 void fs_destroy(void) {
     meta_save(g_fs.meta_path);
-    store_print_stats();
+    struct stat mst;
+    uint64_t meta_sz = (stat(g_fs.meta_path, &mst) == 0) ? (uint64_t)mst.st_size : 0;
+    store_print_stats(meta_sz);
 
     pthread_mutex_lock(&g_fs.table_lock);
     for (int i = 0; i < MAX_FILES; i++) {
@@ -228,6 +232,8 @@ static int dedup_open(const char *path, struct fuse_file_info *fi) {
 }
 
 static int dedup_read(const char *path, char *buf, size_t size, off_t offset, struct fuse_file_info *fi) {
+    struct timespec t_start;
+    clock_gettime(CLOCK_MONOTONIC, &t_start);
     (void)fi;
     pthread_mutex_lock(&g_fs.table_lock);
     dedup_file_t *f = find_file_locked(path);
@@ -274,10 +280,17 @@ static int dedup_read(const char *path, char *buf, size_t size, off_t offset, st
 
     clock_gettime(CLOCK_REALTIME, &f->atime);
     pthread_rwlock_unlock(&f->lock);
+    struct timespec t_end;
+    clock_gettime(CLOCK_MONOTONIC, &t_end);
+    uint64_t dt = (uint64_t)(t_end.tv_sec - t_start.tv_sec) * 1000000000ULL + (uint64_t)(t_end.tv_nsec - t_start.tv_nsec);
+    __sync_fetch_and_add(&g_fs.restore_bytes, total_read);
+    __sync_fetch_and_add(&g_fs.restore_ns, dt);
     return (int)total_read;
 }
 
 static int dedup_write(const char *path, const char *buf, size_t size, off_t offset, struct fuse_file_info *fi) {
+    struct timespec t_start;
+    clock_gettime(CLOCK_MONOTONIC, &t_start);
     (void)fi;
     pthread_mutex_lock(&g_fs.table_lock);
     dedup_file_t *f = find_file_locked(path);
@@ -321,6 +334,10 @@ static int dedup_write(const char *path, const char *buf, size_t size, off_t off
 
     clock_gettime(CLOCK_REALTIME, &f->mtime);
     pthread_rwlock_unlock(&f->lock);
+    struct timespec t_end;
+    clock_gettime(CLOCK_MONOTONIC, &t_end);
+    uint64_t dt = (uint64_t)(t_end.tv_sec - t_start.tv_sec) * 1000000000ULL + (uint64_t)(t_end.tv_nsec - t_start.tv_nsec);
+    __sync_fetch_and_add(&g_fs.ingest_ns, dt);
     return (int)size;
 }
 
